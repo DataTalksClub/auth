@@ -149,3 +149,32 @@ def test_refresh_lock_serializes(tmp_path):
         assert exc.value.code == "lock_timeout"
     with client.refresh_lock(target, timeout=0.2):
         pass
+
+
+def test_a_tls_handshake_timeout_and_a_5xx_are_retried(env_setup):  # noqa: F811
+    import urllib.error
+
+    server, clock = env_setup["server"], env_setup["clock"]
+    transport = _transport(server)
+    polls = []
+
+    def post(url, body, *rest):
+        if url.endswith("/oauth/token"):
+            polls.append(url)
+            if len(polls) == 1:
+                raise urllib.error.URLError(TimeoutError("_ssl.c:1015: handshake timed out"))
+            if len(polls) == 2:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            if len(polls) == 3:
+                return 502, {"message": "Internal Server Error"}
+        status, data = transport(url, body)
+        if url.endswith("/oauth/device"):
+            _approve(server, data["user_code"])
+        return status, data
+
+    payload = client.device_grant(
+        RESOURCE_DAPIER_API, transport=post, prompt=lambda _: None,
+        sleeper=clock.advance, clock=clock,
+    )
+    assert payload["access_token"]
+    assert len(polls) == 4

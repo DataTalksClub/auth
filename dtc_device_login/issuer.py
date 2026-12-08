@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import http.client
 import json
 import os
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -31,7 +33,16 @@ from . import DeviceLoginError, device_login
 ISSUER = "https://oauth.dtcdev.click"
 CLI_CLIENT_ID = "dtc-cli"
 HUMAN_SCOPE = "openid email profile offline_access mcp admin"
-TRANSIENT = (urllib.error.URLError, TimeoutError, ConnectionError)
+# Failures that say nothing about the login: a dropped connection, a TLS
+# handshake timeout, a reset socket. The loop retries them (and 5xx answers).
+# HTTPError is a URLError too, but the transports turn it into an answer first.
+TRANSIENT = (
+    urllib.error.URLError,
+    TimeoutError,
+    ConnectionError,
+    ssl.SSLError,
+    http.client.HTTPException,
+)
 
 
 class IssuerError(Exception):
