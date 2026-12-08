@@ -9,4 +9,4 @@ test:
 	uv run --with pytest python -m pytest
 
 test-node:
-	node --test tests/test_device_login.mjs
+	node --test tests/test_device_login.mjs tests/test_issuer_client.mjs

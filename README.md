@@ -58,6 +58,29 @@ Cognito passes that text to the app's callback as `error_description`, so a
 relying app can tell the person which Google account was refused. Apps must
 show only the validated email address from it, never the raw text.
 
+## CLI human sign-in (shared issuer)
+
+Every DTC CLI signs a person in the same way: the RFC 8628 device grant on
+the shared issuer `https://oauth.dtcdev.click` (`POST /oauth/device`, poll
+`POST /oauth/token`, client `dtc-cli`). The approval page is the issuer's
+`/device`, behind the same Google SSO and `@datatalks.club` rule as every
+browser login, so the error pages are the same for every app. The CLI gets an
+access token bound to its API (`aud` = the app's registered resource, e.g.
+`https://ops.dtcdev.click` or `https://dapier.dtcdev.click`) and a single-use
+rotating refresh token. Apps must not run their own human device-pairing page.
+
+The client lives here, once: `dtc_device_login.issuer` (Python:
+`device_grant`, `refresh`, `revoke`, `refresh_lock`) and
+`dtc_device_login/issuer.mjs` (Node: `deviceGrant`, `refreshGrant`,
+`revokeGrant`, `serviceGrant`). Python CLIs depend on this repository as a
+package (`dtc-shared-auth @ git+https://github.com/DataTalksClub/auth.git`);
+Node CLIs import the module from a checkout (`DTC_AUTH_HOME` or a sibling
+`auth/` directory). Adding an app means registering its resource in
+`src/oauth_server.py` (`CANONICAL_RESOURCES`, `RESOURCE_ALIASES`) and
+`config/clients.json`, then verifying the issuer's tokens in the app's API
+(issuer `https://oauth.dtcdev.click`, JWKS `/.well-known/jwks.json`, audience
+= the resource, `token_use` = `access`).
+
 ## Development
 
 Before pushing, run the local lint and test gate:
