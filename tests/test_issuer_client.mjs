@@ -72,6 +72,15 @@ test("deviceGrant surfaces a denial as DeviceLoginError", async () => {
   );
 });
 
+test("a refused start names the URL, status and the issuer's reason", async () => {
+  const { fetchImpl } = scriptedFetch([[401, { error: "Unauthorized" }]]);
+  await assert.rejects(
+    deviceGrant({ resource: "r", issuer: "https://issuer.test", fetchImpl, prompt: () => {} }),
+    (error) => error instanceof IssuerError && error.code === "start_failed" &&
+      error.message === "Device login start failed at https://issuer.test/oauth/device (HTTP 401): Unauthorized",
+  );
+});
+
 test("refreshGrant rotates and reports refusals with the issuer code", async () => {
   const { fetchImpl, calls } = scriptedFetch([
     [200, { access_token: "a2", refresh_token: "mcpr_2" }],

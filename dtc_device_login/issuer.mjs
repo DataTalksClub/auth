@@ -57,6 +57,14 @@ export async function postJson(url, body, fetchImpl = fetch) {
   return { status: response.status, body: await readJson(response) };
 }
 
+/** One line naming the target, status and the issuer's reason for a failed start. */
+export function startFailure(url, status, body) {
+  const detail = String(body?.error_description || body?.error || "missing device_code/user_code")
+    .trim()
+    .slice(0, 200);
+  return new IssuerError(`Device login start failed at ${url} (HTTP ${status}): ${detail}`, "start_failed");
+}
+
 /** The device loop's transport: the token endpoint is form-encoded. */
 export function issuerPoster(fetchImpl = fetch) {
   return (url, body) =>
@@ -77,7 +85,9 @@ export function claimsOf(token) {
 /**
  * Sign a person in for `resource`; resolves to the issuer's token payload
  * (access_token, refresh_token, expires_in, scope, id_token).
- * Rejects with DeviceLoginError using the shared loop's codes and messages.
+ * Rejects with DeviceLoginError using the shared loop's codes and messages,
+ * or IssuerError (code start_failed) naming the URL, HTTP status and the
+ * issuer's reason when the start is refused.
  */
 export async function deviceGrant({
   resource,
@@ -92,8 +102,18 @@ export async function deviceGrant({
   now,
   timeout = null,
 }) {
+  const send = post || issuerPoster(fetchImpl);
+  // A refused start fails with the concrete reason, not a generic one.
+  const checked = async (url, body) => {
+    const answer = await send(url, body);
+    const data = answer?.body || {};
+    if (url.endsWith("/oauth/device") && (answer?.status !== 200 || !data.device_code || !data.user_code)) {
+      throw startFailure(url, answer?.status, data);
+    }
+    return answer;
+  };
   const options = {
-    post: post || issuerPoster(fetchImpl),
+    post: checked,
     baseUrl: issuerBase(issuer),
     startPath: "/oauth/device",
     tokenPath: "/oauth/token",

@@ -87,6 +87,15 @@ def post_json(url: str, body: dict, timeout: float = 20) -> tuple[int, dict]:
         return exc.code, _read_json(exc.read())
 
 
+def start_failure(url: str, status: int, body: dict) -> IssuerError:
+    """One line naming the target, status and the issuer's reason."""
+    detail = str(body.get("error_description") or body.get("error") or
+                 "missing device_code/user_code").strip()[:200]
+    return IssuerError(
+        f"Device login start failed at {url} (HTTP {status}): {detail}", "start_failed"
+    )
+
+
 def poster(url: str, body: dict) -> tuple[int, dict]:
     """The device loop's transport: the token endpoint is form-encoded."""
     if url.endswith("/oauth/token"):
@@ -119,12 +128,25 @@ def device_grant(
 
     The payload carries ``access_token`` (aud = resource), ``refresh_token``,
     ``expires_in``, ``scope`` and, with ``openid``, an ``id_token``.
-    Raises ``DeviceLoginError`` with the shared loop's codes and messages.
+    Raises ``DeviceLoginError`` with the shared loop's codes and messages,
+    or ``IssuerError`` (code ``start_failed``) naming the URL, HTTP status
+    and the issuer's reason when the start is refused.
     """
     base = issuer_base(issuer)
+    send = transport or poster
+
+    def checked(url: str, body: dict) -> tuple[int, dict]:
+        status, data = send(url, body)
+        if url.endswith("/oauth/device") and (
+            status != 200 or not isinstance(data, dict)
+            or not data.get("device_code") or not data.get("user_code")
+        ):
+            raise start_failure(url, status, data if isinstance(data, dict) else {})
+        return status, data
+
     result = device_login(
         base,
-        transport or poster,
+        checked,
         start_body={"client_id": client_id, "resource": resource, "scope": scope},
         start_path="/oauth/device",
         token_path="/oauth/token",

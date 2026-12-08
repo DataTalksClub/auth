@@ -121,15 +121,17 @@ def test_revoke_kills_the_family(env_setup):  # noqa: F811
         client.refresh(payload["refresh_token"], RESOURCE_DAPIER_API, transport=transport)
 
 
-def test_unknown_resource_is_refused_at_start(env_setup):  # noqa: F811
-    with pytest.raises(DeviceLoginError) as exc:
+def test_unknown_resource_is_refused_at_start_with_the_reason(env_setup):  # noqa: F811
+    with pytest.raises(client.IssuerError) as exc:
         client.device_grant(
             "https://unknown.example.test",
             transport=_transport(env_setup["server"]),
             prompt=lambda _: None,
             sleeper=lambda _: None,
         )
-    assert exc.value.code == "invalid_response"
+    assert exc.value.code == "start_failed"
+    assert "https://oauth.dtcdev.click/oauth/device (HTTP 400)" in str(exc.value)
+    assert "Unknown or unregistered resource indicator" in str(exc.value)
 
 
 def test_issuer_base_honours_the_override(monkeypatch):
