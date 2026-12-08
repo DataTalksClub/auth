@@ -1,10 +1,12 @@
 import time
+import urllib.error
 
 import pytest
 
 from dtc_device_login import (
     GRANT_TYPE,
     DeviceLoginError,
+    describe_error,
     device_login,
     wait_seconds,
 )
@@ -15,7 +17,10 @@ def scripted(responses):
 
     def poster(url, body):
         calls.append({"url": url, "body": body})
-        status, payload = responses.pop(0)
+        item = responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        status, payload = item
         return status, payload
 
     return poster, calls
@@ -120,3 +125,99 @@ def test_custom_paths_and_rewritten_link():
     )
     assert calls[0]["url"].endswith("/api/agent/device/start")
     assert calls[1]["url"].endswith("/api/agent/device/token")
+
+
+START = (200, {"device_code": "secret", "user_code": "ABCD-EFGH", "expires_in": 60, "interval": 5})
+HANDSHAKE = urllib.error.URLError(TimeoutError("_ssl.c:1015: The handshake operation timed out"))
+
+
+def run(poster, **kwargs):
+    return device_login(
+        "https://app.example.test",
+        poster,
+        prompt=lambda _text: None,
+        sleeper=lambda _seconds: None,
+        clock=lambda: 0,
+        **kwargs,
+    )
+
+
+def test_transient_poll_failures_and_5xx_are_retried():
+    poster, calls = scripted([
+        START,
+        HANDSHAKE,
+        (502, {"message": "Internal server error"}),
+        ConnectionResetError(104, "Connection reset by peer"),
+        (400, {"error": "authorization_pending"}),
+        (200, {"token": "issued"}),
+    ])
+    result = run(poster, transient=(urllib.error.URLError, ConnectionError))
+    assert result == {"token": "issued"}
+    assert len(calls) == 6
+
+
+def test_the_start_request_is_retried_on_transient_errors():
+    poster, calls = scripted([HANDSHAKE, (503, {}), START, (200, {"token": "issued"})])
+    assert run(poster, transient=(urllib.error.URLError,)) == {"token": "issued"}
+    assert len(calls) == 4
+
+
+def test_start_gives_up_with_the_network_cause():
+    poster, _calls = scripted([HANDSHAKE, HANDSHAKE, HANDSHAKE])
+    with pytest.raises(DeviceLoginError) as caught:
+        run(poster, transient=(urllib.error.URLError,))
+    assert caught.value.code == "network_error"
+    assert "after 3 attempts" in str(caught.value)
+    assert "handshake operation timed out" in str(caught.value)
+    assert caught.value.__cause__ is HANDSHAKE
+
+
+def test_polling_gives_up_after_consecutive_network_failures():
+    poster, _calls = scripted([START, HANDSHAKE, (400, {"error": "authorization_pending"}),
+                               HANDSHAKE, HANDSHAKE, HANDSHAKE])
+    with pytest.raises(DeviceLoginError) as caught:
+        run(poster, transient=(urllib.error.URLError,), max_transient_failures=3)
+    assert caught.value.code == "network_error"
+    assert "Gave up after 3 failed polls" in str(caught.value)
+    assert "URLError: _ssl.c:1015: The handshake operation timed out" in str(caught.value)
+
+
+def test_untransient_errors_still_raise():
+    poster, _calls = scripted([START, ValueError("bug")])
+    with pytest.raises(ValueError):
+        run(poster, transient=(urllib.error.URLError,))
+
+
+DENIED = "Denied in the browser by op@datatalks.club."
+
+
+def test_server_error_description_is_surfaced():
+    poster, _calls = scripted([
+        START,
+        (400, {"error": "access_denied", "error_description": DENIED}),
+    ])
+    with pytest.raises(DeviceLoginError) as caught:
+        run(poster)
+    assert caught.value.code == "access_denied"
+    assert caught.value.description == DENIED
+    assert str(caught.value) == f"The login was denied in the browser. {DENIED}"
+
+
+def test_start_refusal_names_the_status_and_reason():
+    poster, _calls = scripted([(400, {"error": "invalid_scope"})])
+    with pytest.raises(DeviceLoginError, match=r"HTTP 400.*invalid_scope") as caught:
+        run(poster)
+    assert caught.value.code == "invalid_response"
+
+
+def test_describe_error_walks_the_cause_chain():
+    try:
+        try:
+            raise ConnectionResetError(104, "Connection reset by peer")
+        except ConnectionResetError as inner:
+            raise RuntimeError("poll failed") from inner
+    except RuntimeError as outer:
+        text = describe_error(outer)
+    assert text == (
+        "RuntimeError: poll failed <- ConnectionResetError: [Errno 104] Connection reset by peer"
+    )

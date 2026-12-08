@@ -14,6 +14,15 @@ Pending, slow-down, denial, and expiry use the RFC 8628 ``error`` codes.
 A 200 response with no ``error`` is the app's credential payload, returned
 unchanged. An app whose routes are mounted elsewhere passes ``start_path``
 and ``token_path``.
+
+A server may add an ``error_description`` to a terminal error (who denied
+the request, why a code is unknown). It is surfaced as
+``DeviceLoginError.description`` and appended to the message.
+
+Network trouble is not a verdict. Exceptions listed in ``transient`` and
+5xx answers without an RFC error code are retried: the start request a few
+times, each poll until ``max_transient_failures`` consecutive failures. Then
+the login fails with code ``network_error`` and the last cause chained.
 """
 
 from __future__ import annotations
@@ -24,12 +33,60 @@ GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 START_PATH = "/api/auth/device"
 TOKEN_PATH = "/api/auth/device/token"
 SLOW_DOWN_SECONDS = 5
+START_ATTEMPTS = 3
+MAX_TRANSIENT_FAILURES = 20
+_RFC_ERRORS = {"authorization_pending", "slow_down", "access_denied", "expired_token"}
 
 
 class DeviceLoginError(Exception):
-    def __init__(self, message: str, code: str = "error"):
+    def __init__(self, message: str, code: str = "error", description: str = ""):
         super().__init__(message)
         self.code = code
+        self.description = description
+
+
+class TransientServerError(Exception):
+    """A 5xx answer without an RFC 8628 error code."""
+
+    def __init__(self, url: str, status: int):
+        super().__init__(f"HTTP {status} from {url}")
+        self.status = status
+
+
+def describe_error(exc: BaseException | None) -> str:
+    """One line for a network failure, walking the cause chain.
+
+    ``URLError(reason=TimeoutError('timed out'))`` reads as
+    ``URLError: timed out``; nested causes are joined with ``<-``.
+    """
+    parts: list[str] = []
+    texts: list[str] = []
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen and len(parts) < 4:
+        seen.add(id(exc))
+        reason = getattr(exc, "reason", None)
+        text = str(reason if reason is not None else exc).strip() or "no detail"
+        if text not in texts:
+            texts.append(text)
+            parts.append(f"{type(exc).__name__}: {text}")
+        nxt = exc.__cause__ or exc.__context__
+        if nxt is None and isinstance(reason, BaseException):
+            nxt = reason
+        exc = nxt
+    return " <- ".join(parts) or "unknown error"
+
+
+def _description(result: dict) -> str:
+    raw = result.get("error_description")
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.split())[:300]
+
+
+def _with_description(message: str, description: str) -> str:
+    if not description or description.rstrip(".") in message:
+        return message
+    return f"{message} {description.rstrip('.')}."
 
 
 def absolute_verification_uri(base_url: str, start: dict) -> str:
@@ -82,12 +139,30 @@ def device_login(
     clock=time.time,
     timeout: int | None = None,
     transient: tuple = (),
+    max_transient_failures: int = MAX_TRANSIENT_FAILURES,
 ):
     """Run the device login. ``poster(url, body)`` returns ``(status, dict)``."""
+    transient = tuple(transient)
     base = str(base_url or "").rstrip("/")
     if not base:
         raise DeviceLoginError("A server URL is required.", "invalid_request")
-    status, start = poster(f"{base}{start_path}", dict(start_body or {}))
+    start_url = f"{base}{start_path}"
+    status, start = 0, None
+    for attempt in range(1, START_ATTEMPTS + 1):
+        try:
+            status, start = poster(start_url, dict(start_body or {}))
+        except transient as exc:
+            if attempt == START_ATTEMPTS:
+                raise DeviceLoginError(
+                    f"Could not reach {start_url} after {attempt} attempts: {describe_error(exc)}",
+                    "network_error",
+                ) from exc
+            sleeper(attempt)
+            continue
+        if isinstance(status, int) and status >= 500 and attempt < START_ATTEMPTS:
+            sleeper(attempt)
+            continue
+        break
     offered = (
         status == 200
         and isinstance(start, dict)
@@ -95,7 +170,11 @@ def device_login(
         and start.get("user_code")
     )
     if not offered:
-        raise DeviceLoginError("The server did not offer device login.", "invalid_response")
+        detail = _description(start) if isinstance(start, dict) else ""
+        if not detail and isinstance(start, dict) and isinstance(start.get("error"), str):
+            detail = start["error"][:100]
+        message = f"The server did not offer device login (HTTP {status})."
+        raise DeviceLoginError(_with_description(message, detail), "invalid_response", detail)
 
     interval = _interval(start)
     try:
@@ -119,31 +198,64 @@ def device_login(
         ),
     )
 
+    token_url = f"{base}{token_path}"
+    failures = 0
+    last_failure: BaseException | None = None
+
+    def network_error(prefix: str) -> DeviceLoginError:
+        error = DeviceLoginError(
+            f"{prefix} {token_url}: {describe_error(last_failure)}", "network_error"
+        )
+        error.__cause__ = last_failure
+        return error
+
     while clock() < deadline:
         sleeper(interval)
         if clock() >= deadline:
             break
         try:
             status, result = poster(
-                f"{base}{token_path}",
+                token_url,
                 {"grant_type": GRANT_TYPE, "device_code": start["device_code"]},
             )
-        except transient:
+        except transient as exc:
+            failures += 1
+            last_failure = exc
+            if failures >= max_transient_failures:
+                raise network_error(f"Gave up after {failures} failed polls of") from exc
             continue
         if not isinstance(result, dict):
             result = {}
-        if status == 200 and not result.get("error"):
-            return result
         code = str(result.get("error") or "")
+        if isinstance(status, int) and status >= 500 and code not in _RFC_ERRORS:
+            failures += 1
+            last_failure = TransientServerError(token_url, status)
+            if failures >= max_transient_failures:
+                raise network_error(f"Gave up after {failures} failed polls of")
+            continue
+        failures = 0
+        if status == 200 and not code:
+            return result
+        description = _description(result)
         if code == "slow_down":
             interval += SLOW_DOWN_SECONDS
             continue
         if code == "authorization_pending":
             continue
         if code == "access_denied":
-            raise DeviceLoginError("The login was denied in the browser.", code)
+            raise DeviceLoginError(
+                _with_description("The login was denied in the browser.", description),
+                code,
+                description,
+            )
         if code == "expired_token":
-            raise DeviceLoginError("The code expired. Run login again.", code)
+            raise DeviceLoginError(
+                _with_description("The code expired. Run login again.", description),
+                code,
+                description,
+            )
         detail = code or f"Device login failed ({status})."
-        raise DeviceLoginError(detail, code or "error")
+        raise DeviceLoginError(_with_description(detail, description), code or "error", description)
+    if failures:
+        raise network_error("Timed out; the last polls could not reach")
     raise DeviceLoginError("Timed out waiting for approval. Run login again.", "timeout")
