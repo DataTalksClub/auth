@@ -36,6 +36,7 @@ RESOURCE_DATAOPS_MCP_LAMBDA = (
 RESOURCE_DATAOPS_MCP_CUSTOM = "https://mcp.ops.dtcdev.click/mcp"
 RESOURCE_DATAOPS_MCP_PORTAL = "https://ops.dtcdev.click/mcp"
 RESOURCE_DATAOPS_API = "https://ops.dtcdev.click"
+RESOURCE_DAPIER_API = "https://dapier.dtcdev.click"
 
 CANONICAL_RESOURCES = (
     RESOURCE_HUB_MCP,
@@ -44,6 +45,7 @@ CANONICAL_RESOURCES = (
     RESOURCE_DATAOPS_MCP_CUSTOM,
     RESOURCE_DATAOPS_MCP_PORTAL,
     RESOURCE_DATAOPS_API,
+    RESOURCE_DAPIER_API,
 )
 
 RESOURCE_ALIASES: dict[str, str] = {
@@ -83,6 +85,10 @@ RESOURCE_ALIASES: dict[str, str] = {
     "https://el4jt4z2k4lnxwvoqawrdcsedm0axjzc.lambda-url.eu-west-1.on.aws/api/": (
         RESOURCE_DATAOPS_API
     ),
+    RESOURCE_DAPIER_API: RESOURCE_DAPIER_API,
+    "https://dapier.dtcdev.click/": RESOURCE_DAPIER_API,
+    "https://dapier.dtcdev.click/api": RESOURCE_DAPIER_API,
+    "https://dapier.dtcdev.click/api/": RESOURCE_DAPIER_API,
 }
 
 STANDARD_HUMAN_SCOPES = (
@@ -113,7 +119,7 @@ PRE_REGISTERED_PUBLIC_CLIENTS: dict[str, dict[str, Any]] = {
     },
     "dtc-cli": {
         "client_id": "dtc-cli",
-        "client_name": "DTC Shared CLI Client (hub & dataops)",
+        "client_name": "DTC Shared CLI Client (hub, dataops & dapier)",
         "token_endpoint_auth_method": "none",
         "grant_types": [
             "authorization_code",
