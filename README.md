@@ -37,6 +37,21 @@ every app uses it. The default routes are `POST /api/auth/device` and
 `slow_down`, `access_denied`, and `expired_token`. A 200 response with no
 `error` is that app's credential, which the caller stores.
 
+A terminal poll error may carry an `error_description` (for example who denied
+the code); the loop surfaces it as `DeviceLoginError.description` and in the
+message. Callers pass `transient` (exception classes; Node also takes an
+`isTransient` predicate such as the exported `isNetworkError`) so a dropped
+connection or TLS timeout is retried instead of ending the login; 5xx answers
+without an RFC error code are retried too. After `max_transient_failures`
+consecutive failures (default 20) the login fails with code `network_error`
+and the cause chain in the message.
+
+The domain guard's rejection names the refused account
+(`... Workspace domain (@datatalks.club); someone@gmail.com is not allowed`).
+Cognito passes that text to the app's callback as `error_description`, so a
+relying app can tell the person which Google account was refused. Apps must
+show only the validated email address from it, never the raw text.
+
 ## Development
 
 Before pushing, run the local lint and test gate:

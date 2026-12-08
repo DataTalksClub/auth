@@ -26,8 +26,19 @@ def handler(event, _context):
         or email == expected_suffix
         or not _verified(attributes.get("email_verified"))
     ):
+        # Cognito hands this text to the relying app's callback as
+        # error_description, so apps can tell the person which Google account
+        # was refused. Keep the wording stable: apps parse it with
+        # ``... Workspace domain (@<domain>); <account> is not allowed``.
+        if not email:
+            account = "a Google account without an email address"
+        elif email.endswith(expected_suffix) and email != expected_suffix:
+            account = f"{email} (email not verified by Google)"
+        else:
+            account = email
         raise ValueError(
-            "Sign-in is restricted to a verified account in the approved Workspace domain"
+            "Sign-in is restricted to a verified account in the approved Workspace domain "
+            f"(@{ALLOWED_DOMAIN}); {account} is not allowed"
         )
 
     if federated_signup:

@@ -981,7 +981,10 @@ def test_non_datatalks_account_denied_and_pkce_enforced(env_setup):
         )
     )
     assert r2["statusCode"] == 403
-    assert json.loads(r2["body"])["error"] == "access_denied"
+    assert r2["headers"]["content-type"].startswith("text/html")
+    assert "This Google account is not allowed" in r2["body"]
+    assert "<strong>outsider@gmail.com</strong>" in r2["body"]
+    assert "@datatalks.club" in r2["body"]
 
     # Cognito DomainGuardFunction error redirect to /auth/callback also returns 403
     r3 = server.dispatch(
@@ -998,6 +1001,134 @@ def test_non_datatalks_account_denied_and_pkce_enforced(env_setup):
         )
     )
     assert r3["statusCode"] == 403
+    assert "This Google account is not allowed" in r3["body"]
+
+
+def _callback_error(server, **query):
+    return server.dispatch(_make_event("GET", "/auth/callback", query=query))
+
+
+def test_callback_errors_name_the_concrete_reason(env_setup):
+    server = env_setup["server"]
+    guard = (
+        "PreSignUp failed with error Sign-in is restricted to a verified account in the "
+        "approved Workspace domain (@datatalks.club); someone@gmail.com is not allowed."
+    )
+    wrong = _callback_error(server, error="invalid_request", error_description=guard)
+    assert wrong["statusCode"] == 403
+    assert "<strong>someone@gmail.com</strong>" in wrong["body"]
+    assert "wrong_account (invalid_request)" in wrong["body"]
+    assert wrong["headers"]["cache-control"] == "no-store"
+    assert "default-src 'none'" in wrong["headers"]["content-security-policy"]
+
+    unverified = _callback_error(
+        server,
+        error="invalid_request",
+        error_description=guard.replace(
+            "someone@gmail.com", "op@datatalks.club (email not verified by Google)"
+        ),
+    )
+    assert "not verified" in unverified["body"]
+    assert "<strong>op@datatalks.club</strong>" in unverified["body"]
+
+    cancelled = _callback_error(server, error="access_denied")
+    assert "Sign-in was cancelled" in cancelled["body"]
+
+    crafted = _callback_error(
+        server,
+        error="<script>",
+        error_description="Call +1 555 0100 to unlock <b>your account</b>",
+    )
+    assert "<script>" not in crafted["body"]
+    assert "555" not in crafted["body"]
+    assert "provider_error (error)" in crafted["body"]
+
+    injected = _callback_error(
+        server,
+        error="invalid_request",
+        error_description=guard.replace("someone@gmail.com", "<img src=x>@evil.test"),
+    )
+    assert "<img" not in injected["body"]
+    assert "This Google account is not allowed" in injected["body"]
+
+    assert "Incomplete sign-in response" in _callback_error(server)["body"]
+    expired = _callback_error(server, code="abc", state="unknown-state")
+    assert expired["statusCode"] == 400
+    assert "Sign-in link expired" in expired["body"]
+
+
+def test_device_page_explains_unknown_and_expired_codes(env_setup):
+    server, clock = env_setup["server"], env_setup["clock"]
+    value = server.create_session_cookie_value({"sub": "s-1", "email": "op@datatalks.club"})
+    cookie = f"{SESSION_COOKIE_NAME}={value}"
+    csrf = server.csrf_token_for_session(server.verify_session_cookie_value(value), "device")
+
+    page = server.dispatch(
+        _make_event("GET", "/device", query={"code": "ZZZZ-ZZZZ"}, cookies=[cookie])
+    )
+    assert "Code ZZZZ-ZZZZ is unknown" in page["body"]
+
+    unknown = server.dispatch(
+        _make_event(
+            "POST", "/device", body={"user_code": "ZZZZ-ZZZZ", "csrf_token": csrf}, cookies=[cookie]
+        )
+    )
+    assert unknown["statusCode"] == 400
+    assert "Code ZZZZ-ZZZZ is unknown" in unknown["body"]
+
+    no_session = server.dispatch(_make_event("POST", "/device", body={"user_code": "ABCD-EFGH"}))
+    assert no_session["statusCode"] == 401
+    assert "Sign in to approve this device" in no_session["body"]
+
+    stale = server.dispatch(
+        _make_event(
+            "POST", "/device", body={"user_code": "ABCD-EFGH", "csrf_token": "x"}, cookies=[cookie]
+        )
+    )
+    assert stale["statusCode"] == 403
+    assert "csrf_mismatch" in stale["body"]
+
+    start = json.loads(
+        server.dispatch(_make_event("POST", "/oauth/device", body={"client_id": "dtc-cli"}))["body"]
+    )
+    denied = server.dispatch(
+        _make_event(
+            "POST",
+            "/device",
+            body={"user_code": start["user_code"], "csrf_token": csrf, "decision": "deny"},
+            cookies=[cookie],
+        )
+    )
+    assert "denied" in denied["body"]
+    poll = server.dispatch(
+        _make_event(
+            "POST",
+            "/oauth/token",
+            body={
+                "grant_type": DEVICE_GRANT_TYPE,
+                "device_code": start["device_code"],
+                "client_id": "dtc-cli",
+            },
+        )
+    )
+    assert json.loads(poll["body"]) == {
+        "error": "access_denied",
+        "error_description": "Denied on the device page by op@datatalks.club.",
+    }
+
+    start2 = json.loads(
+        server.dispatch(_make_event("POST", "/oauth/device", body={"client_id": "dtc-cli"}))["body"]
+    )
+    clock.advance(601)
+    expired = server.dispatch(
+        _make_event(
+            "POST",
+            "/device",
+            body={"user_code": start2["user_code"], "csrf_token": csrf},
+            cookies=[cookie],
+        )
+    )
+    assert "has expired" in expired["body"]
 
 
 def test_spki_parser_and_service_client_provisioning_helper():

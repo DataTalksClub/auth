@@ -59,3 +59,17 @@ def test_non_google_and_admin_password_triggers_pass_through():
     ):
         original = copy.deepcopy(value)
         assert domain_guard.handler(value, None) == original
+
+
+def test_rejection_names_the_refused_account_for_the_callback_page():
+    with pytest.raises(ValueError) as caught:
+        domain_guard.handler(event("PreSignUp_ExternalProvider", "Person@Example.com"), None)
+    assert str(caught.value) == (
+        "Sign-in is restricted to a verified account in the approved Workspace domain "
+        "(@datatalks.club); person@example.com is not allowed"
+    )
+    with pytest.raises(ValueError, match=r"person@datatalks.club \(email not verified by Google\)"):
+        unverified = event(
+            "PreAuthentication_Authentication", "person@datatalks.club", verified="false"
+        )
+        domain_guard.handler(unverified, None)

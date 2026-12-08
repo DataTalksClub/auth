@@ -16,6 +16,7 @@ import html
 import ipaddress
 import json
 import os
+import re
 import secrets
 import time
 import urllib.error
@@ -462,6 +463,117 @@ def normalize_human_scope(raw_scope: str | None) -> str:
         if required not in kept:
             kept.append(required)
     return " ".join(kept)
+
+
+_GUARD_REJECTION = re.compile(
+    r"approved Workspace domain \(@(?P<domain>[A-Za-z0-9.-]{1,100})\); "
+    r"(?P<account>.{1,300}?) is not allowed"
+)
+_ACCOUNT_EMAIL = re.compile(r"^[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}$")
+_ERROR_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def safe_account(value: Any) -> str:
+    """An email address fit to show back to the person, or ''."""
+    text = str(value or "").strip()
+    return text.lower() if _ACCOUNT_EMAIL.match(text) else ""
+
+
+def classify_cognito_error(error: Any, description: Any) -> tuple[str, str, str]:
+    """``(reason, account, code)`` for an error redirect from Cognito.
+
+    The domain guard's rejection text names the refused account
+    (``... Workspace domain (@datatalks.club); x@gmail.com is not allowed``).
+    Free text from the query string is never shown as is: only a validated
+    email address and a plain error code survive, so a crafted link cannot
+    put arbitrary words on this page.
+    """
+    code = str(error or "").strip()
+    code = code if _ERROR_CODE.match(code) else "error"
+    desc = str(description or "")
+    match = _GUARD_REJECTION.search(desc)
+    if match:
+        raw = match.group("account")
+        unverified = raw.endswith(" (email not verified by Google)")
+        account = safe_account(raw.split(" ", 1)[0])
+        return ("unverified_account" if unverified else "wrong_account"), account, code
+    if "Workspace domain" in desc:
+        return "wrong_account", "", code
+    if code == "access_denied":
+        return "cancelled", "", code
+    return "provider_error", "", code
+
+
+_SIGNIN_PAGE_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+    "form-action 'self'; frame-ancestors 'none'"
+)
+
+
+def signin_error_page(
+    status: int,
+    title: str,
+    paragraphs: list[str],
+    *,
+    action_href: str = "",
+    action_label: str = "",
+    detail: str = "",
+) -> dict[str, Any]:
+    """A plain HTML page for a browser-facing sign-in or device error.
+
+    ``paragraphs`` are trusted HTML fragments built by the caller from
+    escaped values; ``detail`` is a short technical code shown in monospace.
+    """
+    body = "".join(f"<p>{p}</p>" for p in paragraphs)
+    if detail:
+        body += f'<p class="detail">Error code: <code>{html.escape(detail)}</code></p>'
+    if action_href:
+        body += (
+            f'<p><a class="action" href="{html.escape(action_href, quote=True)}">'
+            f"{html.escape(action_label or 'Try again')}</a></p>"
+        )
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>{html.escape(title)} · DataTalksClub</title>
+  <style>
+    :root {{ color-scheme: light dark; }}
+    body {{ font-family: system-ui, sans-serif; background: #f7f7f5; color: #222; display: grid;
+      place-items: center; min-height: 100vh; margin: 0; }}
+    .card {{ background: #fff; border: 1px solid #e2e2dd; border-radius: 12px; padding: 28px;
+      max-width: 480px; width: calc(100% - 48px); box-sizing: border-box; }}
+    h1 {{ font-size: 20px; margin: 0 0 12px; }}
+    p {{ line-height: 1.5; }}
+    .detail {{ color: #666; font-size: 13px; }}
+    .action {{ font-weight: 600; color: #1f6f64; }}
+    @media (prefers-color-scheme: dark) {{
+      body {{ background: #0d1117; color: #e6edf3; }}
+      .card {{ background: #161b22; border-color: #30363d; }}
+      .detail {{ color: #9198a1; }} .action {{ color: #58a6ff; }}
+    }}
+  </style>
+</head>
+<body>
+  <main class="card" role="alert">
+    <h1>{html.escape(title)}</h1>
+    {body}
+  </main>
+</body>
+</html>"""
+    return {
+        "statusCode": status,
+        "headers": {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "referrer-policy": "no-referrer",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": _SIGNIN_PAGE_CSP,
+        },
+        "body": page,
+    }
 
 
 def is_allowed_workspace_email(email: Any, email_verified: Any, allowed_domain: str) -> bool:
@@ -1048,6 +1160,8 @@ class OAuthServer:
     }}
     .approve {{ background: #1f6f64; color: #fff; }}
     .deny {{ background: #fff; color: #444; border-color: #ccc; }}
+    .notice {{ background: #fff4f2; border: 1px solid #f0b8ad; color: #8a2a17;
+      border-radius: 6px; padding: 10px 12px; }}
   </style>
 </head>
 <body>
@@ -1197,47 +1311,126 @@ class OAuthServer:
             raise ValueError("Cognito id_token nonce mismatch")
         return claims
 
-    def handle_cognito_callback(self, params: dict[str, str]) -> dict[str, Any]:
-        if params.get("error"):
-            desc = str(params.get("error_description") or params.get("error") or "Access denied")
-            prefix = "Sign-in is restricted to a verified account in the approved Workspace domain"
-            return self._json_response(
+    def _retry_target(self, upstream: dict[str, Any] | None) -> tuple[str, str]:
+        """Where "Try again" goes for a failed sign-in, from its pending state."""
+        if upstream and upstream.get("kind") == "device":
+            user_code = str(upstream.get("user_code") or "")
+            query = urllib.parse.urlencode({"code": user_code})
+            return (f"/device?{query}" if user_code else "/device"), "Try again"
+        if upstream and upstream.get("authorize_params"):
+            query = urllib.parse.urlencode(upstream.get("authorize_params") or {})
+            return f"/oauth/authorize?{query}", "Try again"
+        return "", ""
+
+    def _signin_failure(
+        self,
+        reason: str,
+        *,
+        account: str = "",
+        code: str = "",
+        upstream: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """The concrete reason a browser sign-in failed, as an HTML page."""
+        domain = html.escape(self.allowed_domain)
+        who = f"<strong>{html.escape(account)}</strong>" if account else "a Google account"
+        href, label = self._retry_target(upstream)
+        switch = (
+            "Choose your @"
+            + domain
+            + " account in Google's account picker (or sign out of the other Google account, "
+            "or use a private window), then try again."
+        )
+        pages = {
+            "wrong_account": (
                 403,
-                {
-                    "error": "access_denied",
-                    "error_description": f"{prefix}: {desc}",
-                },
+                "This Google account is not allowed",
+                [
+                    f"You signed in with {who}. Only verified <strong>@{domain}</strong> "
+                    "accounts can sign in here.",
+                    switch,
+                ],
+            ),
+            "unverified_account": (
+                403,
+                "This Google account is not verified",
+                [
+                    f"You signed in with {who}, but Google does not report the address as "
+                    f"verified. Only verified <strong>@{domain}</strong> accounts can sign in.",
+                    switch,
+                ],
+            ),
+            "cancelled": (
+                403,
+                "Sign-in was cancelled",
+                ["Google sign-in was cancelled or consent was not given. Nothing was approved."],
+            ),
+            "provider_error": (
+                502,
+                "Google sign-in failed",
+                ["The sign-in service returned an error before you were signed in. "
+                 "Nothing was approved; try again."],
+            ),
+            "missing_code": (
+                400,
+                "Incomplete sign-in response",
+                ["The sign-in response did not include a code and state. Start again from "
+                 "the link in your terminal or app."],
+            ),
+            "state_expired": (
+                400,
+                "Sign-in link expired",
+                ["This sign-in attempt expired or was already used (unknown state). Sign-in "
+                 "attempts are valid for a few minutes and work once. Start again from the "
+                 "link in your terminal or app."],
+            ),
+            "exchange_failed": (
+                400,
+                "Sign-in could not be completed",
+                ["Google signed you in, but the sign-in code could not be exchanged or "
+                 "verified (it may have expired or been used already). Nothing was "
+                 "approved; try again."],
+            ),
+        }
+        status, title, paragraphs = pages.get(reason, pages["provider_error"])
+        detail = reason if not code or code == reason else f"{reason} ({code})"
+        return signin_error_page(
+            status, title, paragraphs, action_href=href, action_label=label, detail=detail
+        )
+
+    def handle_cognito_callback(self, params: dict[str, str]) -> dict[str, Any]:
+        state = (params.get("state") or "").strip()
+        if params.get("error"):
+            reason, account, code = classify_cognito_error(
+                params.get("error"), params.get("error_description")
             )
+            upstream = self.store.get(f"UPSTREAM#{state}") if state else None
+            return self._signin_failure(reason, account=account, code=code, upstream=upstream)
 
         code = (params.get("code") or "").strip()
-        state = (params.get("state") or "").strip()
         if not code or not state:
-            return self._json_response(
-                400, {"error": "invalid_request", "error_description": "Missing code or state"}
-            )
+            return self._signin_failure("missing_code")
 
         upstream = self.store.consume_once(f"UPSTREAM#{state}", "used")
         if not upstream or self.now() > int(upstream.get("ttl") or 0):
-            return self._json_response(
-                400, {"error": "invalid_grant", "error_description": "Expired or invalid state"}
-            )
+            return self._signin_failure("state_expired")
 
         try:
             claims = self.cognito_token_exchanger(
                 code, str(upstream["cognito_verifier"]), str(upstream["nonce"])
             )
         except Exception as err:
-            return self._json_response(
-                400, {"error": "invalid_grant", "error_description": str(err)}
-            )
+            reason = "nonce_mismatch" if "nonce" in str(err).lower() else "token_exchange"
+            return self._signin_failure("exchange_failed", code=reason, upstream=upstream)
 
         email = claims.get("email")
         email_verified = claims.get("email_verified")
         if not is_allowed_workspace_email(email, email_verified, self.allowed_domain):
-            msg = "Sign-in is restricted to a verified account in the approved Workspace domain"
-            return self._json_response(
-                403,
-                {"error": "access_denied", "error_description": msg},
+            account = safe_account(email)
+            domain_ok = account.endswith("@" + self.allowed_domain)
+            return self._signin_failure(
+                "unverified_account" if domain_ok else "wrong_account",
+                account=account,
+                upstream=upstream,
             )
 
         cookie_val = self.create_session_cookie_value(
@@ -1697,13 +1890,18 @@ class OAuthServer:
     def handle_device_page_get(
         self, params: dict[str, str], session: dict[str, Any] | None
     ) -> dict[str, Any]:
-        user_code = (params.get("code") or params.get("user_code") or "").strip().upper()
+        user_code = (params.get("code") or params.get("user_code") or "").strip().upper()[:32]
         if session is None:
             return self._start_cognito_login({"kind": "device", "user_code": user_code})
 
         csrf = self.csrf_token_for_session(session, "device")
         email_esc = html.escape(str(session["email"]))
         code_esc = html.escape(user_code)
+        notice = ""
+        if user_code:
+            problem = self._user_code_problem(user_code)
+            if problem:
+                notice = f'<p class="notice" role="alert">{html.escape(problem)}</p>'
         page = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1748,12 +1946,16 @@ class OAuthServer:
     }}
     .approve {{ background: #1f6f64; color: #fff; }}
     .deny {{ background: #fff; color: #444; border-color: #ccc; }}
+    .notice {{ background: #fff4f2; border: 1px solid #f0b8ad; color: #8a2a17;
+      border-radius: 6px; padding: 10px 12px; }}
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Confirm CLI Device Login</h1>
     <p>Signed in as <strong>{email_esc}</strong></p>
+    {notice}
+    {notice}
     <form method="post" action="/device">
       <input type="hidden" name="csrf_token" value="{html.escape(csrf)}">
       <label for="user_code">Device Code</label>
@@ -1772,26 +1974,73 @@ class OAuthServer:
             "body": page,
         }
 
+    def _user_code_problem(self, user_code: str) -> str:
+        """Why a user code cannot be approved right now, or '' when it can."""
+        lookup = self.store.get(f"USERCODE#{user_code}")
+        if not lookup:
+            return (
+                f"Code {user_code} is unknown. Check it against your terminal, or run the "
+                "login command again for a new code."
+            )
+        if self.now() >= int(lookup.get("expires_at") or 0):
+            return f"Code {user_code} has expired. Run the login command again for a new code."
+        device_row = self.store.get(f"DEVICE#{lookup['device_code_hash']}")
+        if not device_row or self.now() >= int(device_row.get("expires_at") or 0):
+            return f"Code {user_code} has expired. Run the login command again for a new code."
+        status = str(device_row.get("status") or "")
+        if status in {"approved", "consumed"}:
+            return f"Code {user_code} was already approved. Return to your terminal."
+        if status == "denied":
+            return (
+                f"Code {user_code} was denied. Run the login command again if you meant to sign in."
+            )
+        return ""
+
     def handle_device_page_post(
         self, form: dict[str, str], session: dict[str, Any] | None
     ) -> dict[str, Any]:
+        user_code = str(form.get("user_code") or form.get("code") or "").strip().upper()[:32]
+        again = f"/device?{urllib.parse.urlencode({'code': user_code})}" if user_code else "/device"
         if session is None:
-            return self._json_response(401, {"error": "access_denied"})
+            return signin_error_page(
+                401,
+                "Sign in to approve this device",
+                ["Your sign-in session is missing or expired, so nothing was approved. Open "
+                 "the link again and sign in with your verified @"
+                 + html.escape(self.allowed_domain) + " account."],
+                action_href=again,
+                action_label="Sign in and continue",
+                detail="no_session",
+            )
         expected_csrf = self.csrf_token_for_session(session, "device")
         if not hmac.compare_digest(str(form.get("csrf_token") or ""), expected_csrf):
-            return self._json_response(403, {"error": "invalid_request"})
-
-        user_code = str(form.get("user_code") or form.get("code") or "").strip().upper()
-        lookup = self.store.get(f"USERCODE#{user_code}")
-        if not lookup or self.now() >= int(lookup.get("expires_at") or 0):
-            return self._json_response(
-                400, {"error": "expired_token", "error_description": "Invalid or expired user_code"}
+            return signin_error_page(
+                403,
+                "Form expired",
+                ["This approval form is stale or came from another page (CSRF check failed), "
+                 "so nothing was approved. Reload the page and decide again."],
+                action_href=again,
+                action_label="Reload",
+                detail="csrf_mismatch",
             )
 
+        if user_code:
+            problem = self._user_code_problem(user_code)
+        else:
+            problem = "Enter the code shown in your terminal."
+        if problem:
+            return signin_error_page(
+                400,
+                "This code cannot be approved",
+                [html.escape(problem)],
+                action_href="/device",
+                action_label="Enter another code",
+                detail="expired_token",
+            )
+
+        lookup = self.store.get(f"USERCODE#{user_code}") or {}
         dev_pk = f"DEVICE#{lookup['device_code_hash']}"
-        device_row = self.store.get(dev_pk)
-        if not device_row or self.now() >= int(device_row.get("expires_at") or 0):
-            return self._json_response(400, {"error": "expired_token"})
+        device_row = self.store.get(dev_pk) or {}
 
         decision = str(form.get("decision") or "approve").strip().lower()
         if decision == "approve":
@@ -1802,7 +2051,8 @@ class OAuthServer:
             msg = "Device login approved. You may close this window and return to your terminal."
         else:
             device_row["status"] = "denied"
-            msg = "Device login denied."
+            device_row["denied_by"] = str(session.get("email") or "")
+            msg = "Device login denied. Nothing was authorized."
         self.store.put(dev_pk, device_row)
         return {
             "statusCode": 200,
@@ -1820,7 +2070,10 @@ class OAuthServer:
         dev_pk = f"DEVICE#{sha256_hex(raw_device)}"
         device_row = self.store.get(dev_pk)
         if not device_row:
-            return 400, {"error": "invalid_grant"}
+            return 400, {
+                "error": "invalid_grant",
+                "error_description": "Unknown device code. Run the login command again.",
+            }
 
         stored_client = str(device_row.get("client_id") or "")
         if client_id and stored_client and client_id != stored_client:
@@ -1828,13 +2081,26 @@ class OAuthServer:
 
         now = self.now()
         if now >= int(device_row.get("expires_at") or 0):
-            return 400, {"error": "expired_token"}
+            minutes = max(DEVICE_CODE_TTL_SECONDS // 60, 1)
+            return 400, {
+                "error": "expired_token",
+                "error_description": f"Device codes are valid for {minutes} minutes.",
+            }
 
         status = device_row.get("status")
         if status == "denied":
-            return 400, {"error": "access_denied"}
+            denier = safe_account(device_row.get("denied_by"))
+            body = {"error": "access_denied"}
+            if denier:
+                body["error_description"] = f"Denied on the device page by {denier}."
+            return 400, body
         if status == "consumed":
-            return 400, {"error": "invalid_grant"}
+            return 400, {
+                "error": "invalid_grant",
+                "error_description": (
+                    "This device code was already used. Run the login command again."
+                ),
+            }
         if status == "pending":
             last_polled = int(device_row.get("last_polled_at") or 0)
             interval = int(device_row.get("interval") or 5)
