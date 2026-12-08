@@ -1,7 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "dtc-shared-auth"
-version = "0.1.0"
+version = "0.2.0"
+description = "Shared CLI device-login loop for apps on the DTC auth layer"
 requires-python = ">=3.12"
+dependencies = []
+
+# Only the device-login module ships as a package. Apps and community-base
+# depend on it with `dtc-shared-auth @ git+https://github.com/DataTalksClub/auth@<ref>`.
+[tool.hatch.build.targets.wheel]
+packages = ["dtc_device_login"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

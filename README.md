@@ -46,6 +46,12 @@ without an RFC error code are retried too. After `max_transient_failures`
 consecutive failures (default 20) the login fails with code `network_error`
 and the cause chain in the message.
 
+Python apps install the module as the `dtc-shared-auth` package
+(`dtc-shared-auth @ git+https://github.com/DataTalksClub/auth@<ref>`); only
+`dtc_device_login` ships in the wheel. DataTalksClub/community-base depends on
+it, so the DTC website (`dtc`) and AI Shipping Labs (`asl`) CLIs run this loop
+through `community_base.device_login`.
+
 The domain guard's rejection names the refused account
 (`... Workspace domain (@datatalks.club); someone@gmail.com is not allowed`).
 Cognito passes that text to the app's callback as `error_description`, so a
