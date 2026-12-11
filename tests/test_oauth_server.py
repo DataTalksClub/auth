@@ -21,6 +21,7 @@ from src.oauth_server import (
     RESOURCE_DATAOPS_MCP_PORTAL,
     RESOURCE_HUB_API,
     RESOURCE_HUB_MCP,
+    RESOURCE_SCHEDULER_API,
     SESSION_COOKIE_NAME,
     InMemoryOAuthStore,
     LocalRs256Signer,
@@ -1398,3 +1399,38 @@ def test_review_findings_hardening_and_edge_cases(env_setup):
     )
     assert mixed_dcr["statusCode"] == 400
 
+
+
+def test_scheduler_api_resource_registration(env_setup):
+    """Scheduler CLI resource: canonical audience, aliases, and discovery advertisement."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    server = env_setup["server"]
+
+    assert RESOURCE_SCHEDULER_API == "https://scheduler.dtcdev.click"
+    assert RESOURCE_SCHEDULER_API in CANONICAL_RESOURCES
+
+    for alias in (
+        "https://scheduler.dtcdev.click",
+        "https://scheduler.dtcdev.click/",
+        "https://scheduler.dtcdev.click/api",
+        "https://scheduler.dtcdev.click/api/",
+    ):
+        assert normalize_resource(alias) == RESOURCE_SCHEDULER_API
+
+    doc = server.discovery_metadata()
+    assert RESOURCE_SCHEDULER_API in doc["resources_supported"]
+
+    registered = _json.loads(
+        (_Path(__file__).parents[1] / "config" / "clients.json").read_text()
+    )["registered_resources"]
+    assert RESOURCE_SCHEDULER_API in registered
+
+    # Unknown resources are still rejected (token stays scoped to this resource).
+    try:
+        normalize_resource("https://evil.example.com")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unregistered resource indicator must be rejected")

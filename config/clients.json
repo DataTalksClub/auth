@@ -12,7 +12,8 @@
     "https://mcp.ops.dtcdev.click/mcp",
     "https://ops.dtcdev.click/mcp",
     "https://ops.dtcdev.click",
-    "https://dapier.dtcdev.click"
+    "https://dapier.dtcdev.click",
+    "https://scheduler.dtcdev.click"
   ],
   "clients": [
     {
